@@ -31,7 +31,7 @@
               <span class="zoom-value">{{ selectedZoom }}</span>
             </div>
 
-            <div class="zoom-table">
+            <div ref="zoomTable" class="zoom-table">
               <div class="zoom-row header">
                 <span>级别</span>
                 <span>瓦片数</span>
@@ -65,13 +65,28 @@
             <input v-model="nearest" type="checkbox" /> 用最接近的日期替补缺失日期
           </label>
           <label><input v-model="allowMissing" type="checkbox" /> 允许缺失瓦片保留透明</label>
-          <p v-if="!grid?.canExport" role="status">请降低缩放级别。每次最多导出 256 块瓦片，单边最多 8192 像素。</p>
+          <p v-if="!grid" role="status">选区无效，请重新框选。</p>
+          <div v-else-if="grid.partCount > 1" class="parts" role="status">
+            <strong>{{ selectedZoom }} 级 · {{ grid.total }} 块瓦片 · {{ grid.partsAcross }} 列 × {{ grid.partsDown }} 行</strong>
+            <p>按原分辨率导出 {{ grid.partCount }} 个分片，{{ format === 'tif' ? '文件合计约' : '未压缩约' }} {{ getFileSize(selectedZoom) }}。</p>
+            <label v-if="supportsDirectory">
+              <input type="checkbox" v-model="saveAll" /> 自动保存到文件夹
+            </label>
+            <template v-if="useDirectory">
+              <p>请保持页面打开。中断后用相同参数选择同一文件夹，可跳过已保存的分片。</p>
+              <p v-if="format === 'tif'">完成后用 QGIS 打开 mosaic.vrt 即可查看整幅影像。</p>
+            </template>
+            <template v-else>
+              <p v-if="!supportsDirectory">当前浏览器仅支持逐片下载。批量保存请用桌面版 Chrome 或 Edge 打开 HTTPS 页面。</p>
+              <label>下载第 <input type="number" v-model.number="partNumber" min="1" :max="grid.partCount" /> 片（从左到右，逐行编号）</label>
+            </template>
+          </div>
         </div>
 
         <div class="modal-footer">
           <button class="btn cancel" @click="$emit('cancel')">取消</button>
-          <button class="btn confirm" @click="confirm" :disabled="loading || !grid?.canExport">
-            {{ loading ? '下载中...' : '开始下载' }}
+          <button class="btn confirm" @click="confirm" :disabled="loading || !canStart">
+            {{ loading ? '下载中...' : useDirectory ? '选择文件夹并下载' : '开始下载' }}
           </button>
         </div>
       </div>
@@ -94,10 +109,17 @@ const props = defineProps({
 const emit = defineEmits(['cancel', 'confirm'])
 
 const selectedZoom = ref(18)
+const zoomTable = ref(null)
 const format = ref('tif')
 const nearest = ref(false)
 const allowMissing = ref(false)
 const grid = computed(() => getExportGrid(props.bounds, selectedZoom.value, props.provider))
+const supportsDirectory = typeof window.showDirectoryPicker === 'function'
+const saveAll = ref(supportsDirectory)
+const partNumber = ref(1)
+const useDirectory = computed(() => grid.value?.partCount > 1 && saveAll.value)
+const canStart = computed(() => grid.value && (grid.value.partCount === 1 || useDirectory.value ||
+  (Number.isInteger(partNumber.value) && partNumber.value >= 1 && partNumber.value <= grid.value.partCount)))
 const minZoom = 1
 const maxZoom = computed(() => props.provider === 'wayback' ? 20 : 21)
 
@@ -112,8 +134,12 @@ const zoomRange = computed(() => {
 watch(() => props.visible, visible => {
   if (!visible) return
   selectedZoom.value = Math.min(selectedZoom.value, maxZoom.value)
-  while (selectedZoom.value > minZoom && !grid.value?.canExport) selectedZoom.value--
 })
+watch(grid, () => { partNumber.value = 1 })
+watch([zoomTable, selectedZoom], ([table]) => {
+  const row = table?.querySelector('.active')
+  if (row) table.scrollTop = row.offsetTop - (table.clientHeight - row.offsetHeight) / 2
+}, { flush: 'post' })
 
 function getTileCount(z) {
   return `${getExportGrid(props.bounds, z, props.provider)?.total ?? '—'} 块`
@@ -129,34 +155,38 @@ function getFileSize(z) {
   if (!candidate) return '—'
   const bytes = candidate.width * candidate.height * 4
   if (bytes < 1024 * 1024) {
-    return `${(bytes / 1024).toFixed(1)} KB`
+    return `${(bytes / 1024).toFixed(1)} KiB`
   } else if (bytes < 1024 * 1024 * 1024) {
-    return `${(bytes / 1024 / 1024).toFixed(1)} MB`
+    return `${(bytes / 1024 / 1024).toFixed(1)} MiB`
   } else {
-    return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`
+    return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GiB`
   }
 }
 
 function confirm() {
-  if (!grid.value?.canExport || props.loading) return
+  if (!canStart.value || props.loading) return
   emit('confirm', {
     zoom: selectedZoom.value,
     bounds: props.bounds,
     format: format.value,
-    nearest: nearest.value,
+    partIndex: useDirectory.value ? null : partNumber.value - 1,
+    nearest: props.provider === 'google' && nearest.value,
     allowMissing: allowMissing.value
   })
 }
 </script>
 
 <style scoped>
-.export-options { display: grid; gap: 8px; padding: 12px 18px; }
-.export-options p { color: #ffc107; }
+.export-options { display: grid; gap: 8px; padding: 12px 18px; color: #e0e0e0; font-size: 14px; }
+.parts { display: grid; gap: 6px; background: #16213e; padding: 12px; border-radius: 6px; line-height: 1.5; }
+.parts strong { color: #61caff; }
+.parts p { font-size: 13px; color: #ccd5e5; }
+.parts input[type="number"] { width: 84px; padding: 3px; }
 .modal-overlay {
   position: fixed;
   inset: 0;
   background: rgba(0, 0, 0, 0.6);
-  z-index: 9999;
+  z-index: 10002;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -164,10 +194,11 @@ function confirm() {
 
 .modal {
   background: #1a1a2e;
+  color: #e0e0e0;
   border-radius: 12px;
   width: 480px;
   max-width: 90vw;
-  max-height: 80vh;
+  max-height: 92vh;
   overflow-y: auto;
   box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
   border: 1px solid #333;
@@ -257,7 +288,8 @@ function confirm() {
 }
 
 .zoom-table {
-  max-height: 240px;
+  position: relative;
+  max-height: clamp(110px, 24vh, 240px);
   overflow-y: auto;
   border: 1px solid #333;
   border-radius: 6px;
@@ -265,7 +297,8 @@ function confirm() {
 
 .zoom-row {
   display: grid;
-  grid-template-columns: 60px 80px 1fr 100px;
+  grid-template-columns: 12% 25% 39% 24%;
+  overflow-wrap: anywhere;
   padding: 8px 12px;
   font-size: 12px;
   border-bottom: 1px solid #2a2a3e;
@@ -300,6 +333,9 @@ function confirm() {
 }
 
 .modal-footer {
+  position: sticky;
+  bottom: 0;
+  background: #1a1a2e;
   display: flex;
   justify-content: flex-end;
   gap: 10px;
@@ -339,5 +375,16 @@ function confirm() {
 .btn.confirm:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+@media (max-height: 850px) {
+  .modal-header, .modal-footer { padding: 10px 18px; }
+  .modal-body { padding: 10px 18px 0; }
+  .region-info { margin-bottom: 10px; }
+  .zoom-section { margin-top: 10px; }
+  .zoom-slider-row { margin-bottom: 8px; }
+  .zoom-table { max-height: 140px; }
+  .zoom-row { padding: 6px 10px; }
+  .parts { padding: 10px; gap: 4px; }
 }
 </style>

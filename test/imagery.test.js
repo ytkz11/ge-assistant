@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { fromArrayBuffer, writeArrayBuffer } from 'geotiff'
-import { geoTiffMetadata, getExportGrid, latLngToEarthTile, latLngToTile, selectDatedTile } from '../src/imagery-grid.js'
+import { geoTiffMetadata, getExportGrid, getExportPart, latLngToEarthTile, latLngToTile, selectDatedTile } from '../src/imagery-grid.js'
 import { packetIndex, tileToQuadTreePath } from '../src/google-earth.js'
 import { fetchWaybackLayers, getWaybackDates, getWaybackTileUrl } from '../src/esri-wayback.js'
 
@@ -15,8 +15,50 @@ test('export grid crosses the antimeridian and caps canvas size', () => {
   assert.equal(grid.left, 15)
   assert.equal(grid.right, 16)
   assert.equal(grid.width, 512)
-  assert.equal(getExportGrid({ west: 170, east: 180, north: 20, south: 10 }, 20).canExport, false)
+  assert.equal(grid.partCount, 1)
+  const large = getExportGrid({ west: 170, east: 180, north: 20, south: 10 }, 20)
+  assert.ok(large.partCount > 1)
+  assert.equal(getExportPart(large, large.partCount - 1).right, large.right)
   assert.equal(getExportGrid({ west: 170, east: 165, north: 20, south: 10 }, 4), null)
+})
+
+test('level 18 exports cover the requested area exactly once in both projections', () => {
+  const bounds = { north: 22.185, west: 0, south: 22.013, east: 0.248 }
+  for (const [provider, tiles, parts] of [['wayback', 24797, 108], ['google', 22806, 96]]) {
+    const grid = getExportGrid(bounds, 18, provider)
+    assert.equal(grid.total, tiles)
+    assert.equal(grid.partCount, parts)
+    const seen = new Set()
+    for (let i = 0; i < parts; i++) {
+      const part = getExportPart(grid, i)
+      assert.ok(part.total <= 256 && part.width <= 8192 && part.height <= 8192)
+      assert.ok(part.left >= grid.left && part.right <= grid.right)
+      assert.ok(part.top >= grid.top && part.bottom <= grid.bottom)
+      assert.equal(part.width * part.height, part.total * 256 ** 2)
+      assert.equal(part.scale, grid.scale)
+      assert.equal(part.geographic, grid.geographic)
+      assert.equal(part.west, grid.west + (part.left - grid.left) * 256 * grid.scale)
+      assert.equal(part.north, grid.north - (part.top - grid.top) * 256 * grid.scale)
+      for (let y = part.top; y <= part.bottom; y++) {
+        for (let x = part.left; x <= part.right; x++) {
+          const key = `${x},${y}`
+          assert.ok(!seen.has(key))
+          seen.add(key)
+        }
+      }
+    }
+    assert.equal(seen.size, tiles)
+    assert.throws(() => getExportPart(grid, parts), RangeError)
+  }
+})
+
+test('the 8192 pixel limit applies per image even below 256 tiles', () => {
+  const narrow = east => getExportGrid({ west: 0, east, north: 1, south: 0 }, 7, 'google')
+  assert.equal(narrow(90).partCount, 1)
+  const grid = narrow(91)
+  assert.equal(grid.total, 33)
+  assert.equal(grid.partCount, 3)
+  assert.equal(getExportPart(grid, 2).width, 256)
 })
 
 test('GeoTIFF round-trips Web Mercator coordinates and unassociated alpha', async () => {

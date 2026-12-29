@@ -100,8 +100,13 @@ async function handleDownloadConfirm(params) {
   downloading.value = true
   downloadMessage.value = ''
   try {
-    const { total, missing, substituted } = await mapRef.value.downloadTiles(params)
-    downloadMessage.value = `已导出 ${total - missing}/${total} 块瓦片，日期替补 ${substituted} 块。`
+    const { total, missing, substituted, reused } = await mapRef.value.downloadTiles(params)
+    const summary = []
+    const requested = total - reused
+    if (requested) summary.push(`本次成功加载 ${requested - missing}/${requested} 块瓦片，日期替补 ${substituted} 块。`)
+    if (reused) summary.push(`已跳过本地分片覆盖的 ${reused} 块瓦片。`)
+    if (params.partIndex === null && params.format === 'tif') summary.push('用 QGIS 打开 mosaic.vrt 查看整幅影像。')
+    downloadMessage.value = summary.join('')
   } catch (error) {
     downloadMessage.value = error.message
   } finally {

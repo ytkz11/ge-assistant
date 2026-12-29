@@ -20,7 +20,11 @@
     <div v-if="imageryDates.length > 0" class="tile-count">{{ imageryDates.length }} {{ provider === 'wayback' ? '个发布版本' : '个影像日期' }}</div>
     <div v-if="downloading" class="download-progress">
       <div class="progress-bar"><div class="progress-fill" :style="{ width: downloadProgress + '%' }"></div></div>
-      <div class="progress-text">下载中... {{ downloadCurrent }}/{{ downloadTotal }} 瓦片</div>
+      <div class="progress-text">
+        <span v-if="progress.parts > 1">分片 {{ progress.part }}/{{ progress.parts }} · </span>
+        {{ progress.completed }}/{{ progress.total }} 瓦片
+        <button type="button" @click="cancelDownload">停止</button>
+      </div>
     </div>
     <label v-if="selectedDate && provider === 'wayback'" class="history-opacity">
       历史影像不透明度
@@ -47,7 +51,8 @@ import { ref, computed, onMounted, onBeforeUnmount, watch, nextTick } from 'vue'
 import L from 'leaflet'
 import gcoord from 'gcoord'
 import { getWaybackTileUrl } from '../esri-wayback'
-import { getExportGrid, geoTiffMetadata } from '../imagery-grid'
+import { getExportGrid } from '../imagery-grid'
+import { exportImagery } from '../imagery-export'
 import { downloadGoogleTilePerTile } from '../google-earth'
 
 const props = defineProps({
@@ -72,9 +77,12 @@ const zoom = ref(5)
 const historyOpacity = ref(1)
 
 const downloading = ref(false)
-const downloadProgress = ref(0)
-const downloadCurrent = ref(0)
-const downloadTotal = ref(0)
+const progress = ref({})
+const downloadProgress = computed(() => Math.round(progress.value.completed / progress.value.total * 100))
+let controller
+function cancelDownload() {
+  controller?.abort()
+}
 
 const selectionActive = ref(false)
 const selectionDone = ref(false)
@@ -208,110 +216,71 @@ function updateSelRectFromBounds() {
   }
 }
 
-async function loadTileImage(url) {
+function restoreSelection() {
+  const bbox = new URLSearchParams(location.hash.slice(1)).get('bbox')?.split(',')
+  if (bbox?.length !== 4 || bbox.some(value => !value.trim())) return
+  const [west, south, east, north] = bbox.map(Number)
+  const bounds = { west, south, east, north }
+  if (!getExportGrid(bounds, 18, 'google') || west < -180 || west > 180) return
+  map.fitBounds([[south, west], [north, east]], { padding: [32, 32], animate: false })
+  selBounds.value = bounds
+  selectionDone.value = true
+  updateSelRectFromBounds()
+  emit('selection-complete', bounds)
+}
+
+async function loadTileImage(url, signal) {
   const response = await fetch(url, {
     referrerPolicy: 'no-referrer',
-    signal: AbortSignal.timeout(15000)
+    signal: AbortSignal.any([signal, AbortSignal.timeout(15000)])
   })
-  if (!response.ok) return null
+  if (response.status === 404) return null
+  if (!response.ok) throw new Error(`Wayback HTTP ${response.status}`)
   return { image: await createImageBitmap(await response.blob()) }
 }
 
-async function downloadTiles({ bounds, zoom: tileZoom, format, nearest, allowMissing }) {
+async function downloadTiles({ bounds, zoom: tileZoom, format, nearest, allowMissing, partIndex }) {
   if (downloading.value) throw new Error('已有下载任务')
   const { provider, selectedDate, waybackLayers } = props
   const grid = getExportGrid(bounds, tileZoom, provider)
-  if (!grid?.canExport) throw new Error('选区过大或无效，请缩小选区或降低缩放级别')
+  if (!grid) throw new Error('选区无效，请重新框选')
 
   if (!selectedDate) throw new Error('请先选择历史影像日期或 Wayback 发布版本')
   const waybackLayer = waybackLayers.find(layer => layer.date === selectedDate)
   if (provider === 'wayback' && !waybackLayer) throw new Error('请先选择 Wayback 版本')
 
+  controller = new AbortController()
+  const { signal } = controller
   const count = 2 ** tileZoom
   function loadTile(column, row) {
     const x = ((column % count) + count) % count
     if (provider === 'wayback') {
-      return loadTileImage(getWaybackTileUrl(waybackLayer, tileZoom, x, row))
+      return loadTileImage(getWaybackTileUrl(waybackLayer, tileZoom, x, row), signal)
     }
     return downloadGoogleTilePerTile(tileZoom, x, row, selectedDate, nearest)
   }
 
-  const canvas = document.createElement('canvas')
-  canvas.width = grid.width
-  canvas.height = grid.height
-  const ctx = canvas.getContext('2d')
-  if (!ctx) throw new Error('浏览器无法创建导出画布')
-
-  downloading.value = true
-  downloadProgress.value = 0
-  downloadCurrent.value = 0
-  downloadTotal.value = grid.total
-  let missing = 0
-  let substituted = 0
-  let nextTile = 0
-  const columns = grid.right - grid.left + 1
-
-  async function worker() {
-    while (nextTile < grid.total) {
-      const index = nextTile++
-      const x = index % columns
-      const y = Math.floor(index / columns)
-      try {
-        const tile = await loadTile(grid.left + x, grid.top + y)
-        if (tile) {
-          try {
-            ctx.drawImage(tile.image, x * 256, y * 256, 256, 256)
-            if (tile.substituted) substituted++
-          } finally {
-            tile.image.close()
-          }
-        } else {
-          missing++
-        }
-      } catch {
-        missing++
-      }
-      downloadCurrent.value++
-      downloadProgress.value = Math.round(downloadCurrent.value / grid.total * 100)
-    }
-  }
-
+  const batch = grid.partCount > 1 && partIndex == null
+  progress.value = { completed: 0, total: grid.total, part: 1, parts: grid.partCount }
   try {
-    await Promise.all(Array.from({ length: Math.min(4, grid.total) }, worker))
-    if (missing === grid.total || (missing && !allowMissing)) {
-      throw new Error(`${missing}/${grid.total} 块瓦片无法加载，未生成文件`)
+    const directory = batch ? await window.showDirectoryPicker({ mode: 'readwrite' }) : null
+    downloading.value = true
+    return await exportImagery({
+      grid, name: `satellite_${provider}_${selectedDate}_z${tileZoom}`,
+      format, nearest, allowMissing, directory, partIndex, signal, loadTile,
+      onProgress: value => { progress.value = value }
+    })
+  } catch (error) {
+    if (!downloading.value && error.name === 'AbortError') throw new Error('已取消选择文件夹。')
+    const message = signal.aborted ? '已停止下载。' : error.message
+    if (batch && downloading.value) {
+      throw new Error(`分片 ${progress.value.part}/${grid.partCount} · ${message} 可用相同参数选择原文件夹续传。`)
     }
-
-    let blob
-    if (format === 'tif') {
-      const { writeArrayBuffer } = await import('geotiff')
-      const pixels = new Uint8Array(ctx.getImageData(0, 0, grid.width, grid.height).data.buffer)
-      blob = new Blob([writeArrayBuffer(pixels, geoTiffMetadata(grid))], { type: 'image/tiff' })
-    } else {
-      blob = await new Promise((resolve, reject) => {
-        canvas.toBlob(result => result ? resolve(result) : reject(new Error('PNG 编码失败')), 'image/png')
-      })
-    }
-
-    const suffix = [substituted ? 'mixed' : '', missing ? 'partial' : ''].filter(Boolean).join('_')
-    const filename = `satellite_${provider}_${selectedDate || 'current'}_z${tileZoom}${suffix ? '_' + suffix : ''}.${format}`
-    downloadBlob(blob, filename)
-    return { total: grid.total, missing, substituted }
+    throw new Error(message)
   } finally {
     downloading.value = false
-    canvas.width = canvas.height = 0
+    controller = null
   }
-}
-
-function downloadBlob(blob, filename) {
-  const url = URL.createObjectURL(blob)
-  const link = document.createElement('a')
-  link.href = url
-  link.download = filename
-  document.body.appendChild(link)
-  link.click()
-  document.body.removeChild(link)
-  setTimeout(() => URL.revokeObjectURL(url), 30000)
 }
 
 onMounted(async () => {
@@ -335,12 +304,16 @@ onMounted(async () => {
   map.on('moveend', () => { center.value = { lat: map.getCenter().lat, lng: map.getCenter().lng }; zoom.value = map.getZoom(); emit('center-change', { ...center.value, zoom: zoom.value }); updateSelRectFromBounds(); updateLabelsOffset() })
   map.on('zoomend', () => { zoom.value = map.getZoom(); updateSelRectFromBounds(); updateLabelsOffset() })
 
+  restoreSelection()
   center.value = { lat: map.getCenter().lat, lng: map.getCenter().lng }
   zoom.value = map.getZoom()
   emit('center-change', { ...center.value, zoom: zoom.value })
 })
 
-onBeforeUnmount(() => map?.remove())
+onBeforeUnmount(() => {
+  cancelDownload()
+  map?.remove()
+})
 
 watch(() => props.selectionMode, (active) => {
   selectionActive.value = active
@@ -421,6 +394,7 @@ defineExpose({ downloadTiles, clearSelection })
 .download-progress { position: absolute; bottom: 50px; left: 50%; transform: translateX(-50%); z-index: 1001; background: rgba(0,0,0,0.9); padding: 12px 20px; border-radius: 8px; min-width: 200px; max-width: 90vw; }
 .progress-bar { width: 100%; height: 6px; background: #333; border-radius: 3px; overflow: hidden; margin-bottom: 8px; }
 .progress-fill { height: 100%; background: linear-gradient(90deg, #00aaff, #34c759); border-radius: 3px; transition: width 0.1s; }
+.progress-text button { padding: 3px 8px; margin-left: 6px; background: #444; color: white; border: 0; border-radius: 4px; cursor: pointer; }
 .progress-text { color: #ccc; font-size: 12px; text-align: center; }
 
 @media (max-width: 768px) {
