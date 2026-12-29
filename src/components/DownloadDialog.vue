@@ -73,8 +73,12 @@
               <input type="checkbox" v-model="saveAll" /> 自动保存到文件夹
             </label>
             <template v-if="useDirectory">
-              <p>请保持页面打开。中断后用相同参数选择同一文件夹，可跳过已保存的分片。</p>
-              <p v-if="format === 'tif'">完成后用 QGIS 打开 mosaic.vrt 即可查看整幅影像。</p>
+              <label v-if="format === 'tif'">
+                <input type="checkbox" v-model="merge" /> 下载后合并为一个完整的 TIFF
+              </label>
+              <p v-if="format === 'tif' && merge">合并后生成独立的 mosaic.tif，保留分片共需约 {{ getFileSize(selectedZoom, 2) }}。已有分片可用相同参数选择原任务文件夹，直接合并。</p>
+              <p v-else-if="format === 'tif'">仅保留分片和 mosaic.vrt 索引。</p>
+              <p>请保持页面打开。中断后可选择原文件夹续传。</p>
             </template>
             <template v-else>
               <p v-if="!supportsDirectory">当前浏览器仅支持逐片下载。批量保存请用桌面版 Chrome 或 Edge 打开 HTTPS 页面。</p>
@@ -111,6 +115,7 @@ const emit = defineEmits(['cancel', 'confirm'])
 const selectedZoom = ref(18)
 const zoomTable = ref(null)
 const format = ref('tif')
+const merge = ref(true)
 const nearest = ref(false)
 const allowMissing = ref(false)
 const grid = computed(() => getExportGrid(props.bounds, selectedZoom.value, props.provider))
@@ -150,10 +155,10 @@ function getImageSize(z) {
   return candidate ? `${candidate.width} × ${candidate.height}` : '—'
 }
 
-function getFileSize(z) {
+function getFileSize(z, copies = 1) {
   const candidate = getExportGrid(props.bounds, z, props.provider)
   if (!candidate) return '—'
-  const bytes = candidate.width * candidate.height * 4
+  const bytes = candidate.width * candidate.height * 4 * copies
   if (bytes < 1024 * 1024) {
     return `${(bytes / 1024).toFixed(1)} KiB`
   } else if (bytes < 1024 * 1024 * 1024) {
@@ -169,6 +174,7 @@ function confirm() {
     zoom: selectedZoom.value,
     bounds: props.bounds,
     format: format.value,
+    merge: merge.value,
     partIndex: useDirectory.value ? null : partNumber.value - 1,
     nearest: props.provider === 'google' && nearest.value,
     allowMissing: allowMissing.value

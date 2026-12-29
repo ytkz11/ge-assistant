@@ -21,8 +21,11 @@
     <div v-if="downloading" class="download-progress">
       <div class="progress-bar"><div class="progress-fill" :style="{ width: downloadProgress + '%' }"></div></div>
       <div class="progress-text">
-        <span v-if="progress.parts > 1">分片 {{ progress.part }}/{{ progress.parts }} · </span>
-        {{ progress.completed }}/{{ progress.total }} 瓦片
+        <span v-if="progress.merging">合并 TIFF · {{ progress.completed }}/{{ progress.total }} 片</span>
+        <template v-else>
+          <span v-if="progress.parts > 1">分片 {{ progress.part }}/{{ progress.parts }} · </span>
+          {{ progress.completed }}/{{ progress.total }} 瓦片
+        </template>
         <button type="button" @click="cancelDownload">停止</button>
       </div>
     </div>
@@ -239,7 +242,7 @@ async function loadTileImage(url, signal) {
   return { image: await createImageBitmap(await response.blob()) }
 }
 
-async function downloadTiles({ bounds, zoom: tileZoom, format, nearest, allowMissing, partIndex }) {
+async function downloadTiles({ bounds, zoom: tileZoom, format, nearest, allowMissing, partIndex, merge }) {
   if (downloading.value) throw new Error('已有下载任务')
   const { provider, selectedDate, waybackLayers } = props
   const grid = getExportGrid(bounds, tileZoom, provider)
@@ -267,12 +270,15 @@ async function downloadTiles({ bounds, zoom: tileZoom, format, nearest, allowMis
     downloading.value = true
     return await exportImagery({
       grid, name: `satellite_${provider}_${selectedDate}_z${tileZoom}`,
-      format, nearest, allowMissing, directory, partIndex, signal, loadTile,
+      format, nearest, allowMissing, directory, partIndex, signal, loadTile, merge,
       onProgress: value => { progress.value = value }
     })
   } catch (error) {
     if (!downloading.value && error.name === 'AbortError') throw new Error('已取消选择文件夹。')
     const message = signal.aborted ? '已停止下载。' : error.message
+    if (progress.value.merging) {
+      throw new Error(`合并未完成（已处理 ${progress.value.completed}/${grid.partCount} 片）。${message} 分片已保留，可选择原文件夹重新合并。`)
+    }
     if (batch && downloading.value) {
       throw new Error(`分片 ${progress.value.part}/${grid.partCount} · ${message} 可用相同参数选择原文件夹续传。`)
     }

@@ -1,4 +1,5 @@
-import { geoTiffMetadata, getExportPart, TILE_SIZE } from './imagery-grid.js'
+import { geoTiffMetadata, getExportPart, partName, TILE_SIZE } from './imagery-grid.js'
+import { mergeGeoTiff } from './mosaic.js'
 
 export async function geoTiffBlob(part, pixels) {
   const { writeArrayBuffer } = await import('geotiff')
@@ -78,10 +79,6 @@ async function renderPart(part, { loadTile, format, allowMissing, signal, direct
   }
 }
 
-function partName(index, format) {
-  return `part_${String(index + 1).padStart(4, '0')}.${format}`
-}
-
 export function mosaicVrt(grid) {
   const { width, height, west, north, scale, geographic } = grid
   const lines = [
@@ -158,7 +155,7 @@ export async function exportImagery(options) {
   if (directory) {
     const policy = [options.nearest ? 'nearest' : 'exact', options.allowMissing ? 'partial' : 'strict']
     const id = [name, grid.left, grid.top, grid.right, grid.bottom, format, ...policy].join('_')
-    folder = await directory.getDirectoryHandle(id, { create: true })
+    folder = directory.name === id ? directory : await directory.getDirectoryHandle(id, { create: true })
   }
 
   for (let index = first; index < end; index++) {
@@ -190,7 +187,14 @@ export async function exportImagery(options) {
   }
 
   if (folder && format === 'tif') {
+    signal.throwIfAborted()
     await writeFile(folder, 'mosaic.vrt', mosaicVrt(grid))
+    if (options.merge !== false) {
+      const progress = count => onProgress({ merging: true, completed: count, total: grid.partCount })
+      progress(0)
+      const mosaic = await mergeGeoTiff(folder, grid, signal, progress)
+      return { total, missing, substituted, reused, mosaic }
+    }
   }
   return { total, missing, substituted, reused }
 }

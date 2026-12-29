@@ -81,6 +81,10 @@ export function getExportPart(grid, index) {
   }
 }
 
+export function partName(index, format) {
+  return `part_${String(index + 1).padStart(4, '0')}.${format}`
+}
+
 export function geoTiffMetadata(grid) {
   return {
     width: grid.width,
