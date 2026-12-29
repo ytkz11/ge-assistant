@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import { fromArrayBuffer } from 'geotiff'
 import { getExportGrid, getExportPart } from '../src/imagery-grid.js'
 import { exportImagery, geoTiffBlob, mosaicVrt } from '../src/imagery-export.js'
+import { mosaicHeader } from '../src/mosaic.js'
 
 const grid = getExportGrid({ west: 0, east: 91, north: 1, south: 0 }, 7, 'google')
 
@@ -34,18 +35,69 @@ function mockDirectory(files) {
     async getFileHandle(name, options) {
       if (!files.has(name) && !options?.create) throw new DOMException(name, 'NotFoundError')
       return {
+        name,
         async getFile() { return files.get(name) },
         async createWritable() {
-          let pending
+          const chunks = []
           return {
-            async write(content) { pending = content },
-            async close() { files.set(name, pending) }
+            async write(content) { chunks.push(new Blob([content])) },
+            async close() { files.set(name, new Blob(chunks)) },
+            async abort() { chunks.length = 0 }
           }
         }
       }
     }
   }
 }
+
+test('resume produces a standalone tiled TIFF without overwriting an existing mosaic', async () => {
+  const files = new Map([['mosaic.tif', new Blob(['existing'])]])
+  for (let i = 0; i < grid.partCount; i++) {
+    const part = getExportPart(grid, i)
+    const pixels = new Uint8Array(part.width * part.height * 4)
+    pixels.fill(i + 1)
+    pixels.set([10, 20, 30, 0], pixels.length - 4)
+    files.set(`part_000${i + 1}.tif`, await geoTiffBlob(part, pixels))
+  }
+  const progress = []
+  const options = {
+    grid, name: 'test', format: 'tif', directory: mockDirectory(files),
+    signal: new AbortController().signal,
+    onProgress(value) { if (value.merging) progress.push(value.completed) }
+  }
+  const result = await exportImagery(options)
+  assert.equal(result.reused, grid.total)
+  assert.deepEqual(progress, [0, 1, 2, 3])
+  assert.equal(result.mosaic, 'mosaic_1.tif')
+  assert.equal(await files.get('mosaic.tif').text(), 'existing')
+  const tiff = await fromArrayBuffer(await files.get(result.mosaic).arrayBuffer())
+  const image = await tiff.getImage()
+  assert.deepEqual([image.getWidth(), image.getHeight()], [8448, 256])
+  assert.deepEqual(image.getOrigin(), [grid.west, grid.north, 0])
+  assert.equal(image.getGeoKeys().GeographicTypeGeoKey, 4326)
+  for (const x of [4096, 8192]) {
+    const data = await image.readRasters({ window: [x - 1, 255, x + 1, 256], interleave: true })
+    assert.deepEqual([...data], [10, 20, 30, 0, ...Array(4).fill(x / 4096 + 1)])
+  }
+  const controller = new AbortController()
+  await assert.rejects(exportImagery({
+    ...options, signal: controller.signal,
+    onProgress(value) { if (value.merging && value.completed === 1) controller.abort() }
+  }), { name: 'AbortError' })
+  assert.equal(files.has('mosaic_2.tif'), false)
+  assert.ok(files.has('part_0003.tif'))
+})
+
+test('BigTIFF addresses the final tile beyond 4 GiB without allocating the raster', async () => {
+  const world = getExportGrid({ west: -180, east: 180, north: 90, south: -90 }, 8, 'google')
+  const header = mosaicHeader(world)
+  assert.equal(header[2], 43)
+  const image = await (await fromArrayBuffer(header.buffer)).getImage()
+  const directory = image.getFileDirectory()
+  const last = world.total - 1
+  assert.equal(await directory.loadValueIndexed('TileOffsets', last), header.length + last * 256 * 256 * 4)
+  assert.equal(await directory.loadValueIndexed('TileByteCounts', last), 256 * 256 * 4)
+})
 
 test('batch stops on missing data, resumes saved parts, retries and releases canvases', async t => {
   const files = new Map()
